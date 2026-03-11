@@ -1,0 +1,32 @@
+Features We Can Add Next
+
+🔴 High Priority — Fixes Real Problems
+#	Feature	Why It Matters
+1	Resume support	Right now interrupted downloads start from zero. Save piece progress to disk so you can resume where you left off
+2	Write pieces to disk immediately	Currently holds the entire file in RAM (~2.1 GB for Ubuntu). Write each verified piece to disk instantly → uses almost no memory
+3	Multi-file torrent support	Our parser handles multi-file torrents, but the writer just dumps everything as one blob. Need to split pieces across the correct files
+4	UDP tracker support	Many trackers (like the one-piece nyaa tracker) use UDP, which we don't support yet. This would make more torrents work
+5	Reconnection logic	When a peer drops (like when you locked your laptop), reconnect automatically instead of giving up on that peer
+
+🟡 Medium Priority — Makes It Better
+#	Feature	Why It Matters
+6	Rarest-first piece selection	Currently downloads pieces in order. Rarest-first is the standard strategy — improves swarm health and download speed
+7	Endgame mode	When almost done, request the last few pieces from ALL peers simultaneously to avoid one slow peer bottlenecking completion
+8	Argparse CLI	Accept the torrent file path, output dir, max peers etc. as command-line arguments instead of hardcoded constants
+9	Proper logging	Replace all print() calls with Python's logging module — configurable levels, file output, cleaner output
+10	Upload/seeding support	Currently download-only. Responding to request messages from other peers would make us a proper client
+11	Multi-tracker support	Use the announce-list field to try multiple trackers (Ubuntu has 2 — we only tried the first)
+12	Choking algorithm	Implement tit-for-tat — prefer peers that upload to us, which is the core game theory behind BitTorrent
+
+🟢 Nice to Have — Cool Features
+#	Feature	Why It Matters
+13	DHT (Distributed Hash Table)	Trackerless peer discovery — find peers without any central server
+14	PEX (Peer Exchange)	Learn about new peers from connected peers
+15	Magnet link support	Download using magnet:? URIs instead of .torrent files
+16	TUI progress display	A terminal UI with progress bars, speed, ETA, peer list (like htop for torrents)
+17	Download speed limiting	Bandwidth throttling to not saturate your connection
+18	Piece priority / streaming	Download pieces in order for video streaming while downloading
+19	Web dashboard	A browser-based UI showing download progress, peer map, piece visualization
+20	Unit tests	Test the bencode codec, piece verification, message parsing independently
+
+The most impactful next step would be #1 + #2 (resume + disk writing) — that solves both the "lost 1926 pieces" problem you hit earlier and the "2 GB in RAM" issue in one go. Want me to implement any of these?
