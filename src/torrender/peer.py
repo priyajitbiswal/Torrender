@@ -8,27 +8,40 @@ pipelined blocks.
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 import logging
+import socket
 
+from .bencode import BencodeError, bdecode, bdecode_prefix, bencode
 from .protocol import (
     BLOCK_SIZE,
+    EXT_HANDSHAKE_ID,
     HANDSHAKE_LENGTH,
+    LOCAL_EXT_UT_METADATA,
+    LOCAL_EXT_UT_PEX,
     Bitfield,
     MessageId,
     PeerMessage,
     RateLimiter,
     build_handshake,
+    encode_extended_message,
     encode_have,
     encode_message,
     encode_piece,
     encode_request,
-    parse_handshake,
+    parse_extended_payload,
+    parse_handshake_full,
     parse_have_payload,
     parse_piece_payload,
     parse_request_payload,
+    peer_supports_extensions,
 )
-from .tracker import PeerAddress
+from .tracker import (
+    PeerAddress,
+    TrackerError,
+    parse_compact_peers_v4,
+    parse_compact_peers_v6,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +77,11 @@ class PeerConnection:
         self.bytes_uploaded_to_peer = 0
         self.connected = False
         self.remote_peer_id: bytes | None = None
+        self.supports_extensions = False
+        self.remote_extensions: dict[bytes, int] = {}
+        self.remote_metadata_size: int | None = None
+        self.discovered_pex_peers: list[PeerAddress] = []
+        self.metadata_messages: list[tuple[dict[bytes, object], bytes]] = []
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -83,13 +101,16 @@ class PeerConnection:
                 reader.readexactly(HANDSHAKE_LENGTH),
                 timeout=self.timeout,
             )
-            remote_peer_id = parse_handshake(incoming, self.info_hash)
+            reserved, remote_peer_id = parse_handshake_full(incoming, self.info_hash)
             if remote_peer_id == self.peer_id:
                 raise ValueError("Connected to self (peer_id matches our own)")
             self.remote_peer_id = remote_peer_id
+            self.supports_extensions = peer_supports_extensions(reserved)
 
             writer.write(build_handshake(self.info_hash, self.peer_id))
             await writer.drain()
+            if self.supports_extensions:
+                await self.send_extended_handshake()
             return True
         except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
             logger.debug("Inbound handshake failed from %s: %s", self.address, exc)
@@ -123,10 +144,13 @@ class PeerConnection:
                 self._reader.readexactly(HANDSHAKE_LENGTH),
                 timeout=self.timeout,
             )
-            remote_peer_id = parse_handshake(incoming, self.info_hash)
+            reserved, remote_peer_id = parse_handshake_full(incoming, self.info_hash)
             if remote_peer_id == self.peer_id:
                 raise ValueError("Connected to self (peer_id matches our own)")
             self.remote_peer_id = remote_peer_id
+            self.supports_extensions = peer_supports_extensions(reserved)
+            if self.supports_extensions:
+                await self.send_extended_handshake()
             logger.debug("Handshake succeeded with %s", self.address)
             return True
         except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
@@ -172,6 +196,49 @@ class PeerConnection:
         """Send one requested block of data to the peer."""
         await self._send_bytes(encode_piece(piece_index, begin, block_data))
         self.bytes_uploaded_to_peer += len(block_data)
+
+    async def send_extended_handshake(self, metadata_size: int | None = None) -> None:
+        """Advertise supported BEP 10 extensions (``ut_pex`` and ``ut_metadata``)."""
+        payload: dict[bytes, object] = {
+            b"m": {
+                b"ut_pex": LOCAL_EXT_UT_PEX,
+                b"ut_metadata": LOCAL_EXT_UT_METADATA,
+            },
+            b"v": b"Torrender 0.2",
+        }
+        if metadata_size is not None:
+            payload[b"metadata_size"] = metadata_size
+        await self._send_bytes(encode_extended_message(EXT_HANDSHAKE_ID, bencode(payload)))
+
+    async def send_pex(self, peers: Sequence[PeerAddress]) -> None:
+        """Send a BEP 11 PEX ``added``/``added6`` message if the peer supports ``ut_pex``."""
+        remote_pex_id = self.remote_extensions.get(b"ut_pex")
+        if remote_pex_id is None or remote_pex_id == 0:
+            return
+
+        added_v4 = bytearray()
+        added_v6 = bytearray()
+        for peer in peers[:50]:
+            port_bytes = peer.port.to_bytes(2, "big")
+            if ":" in peer.ip:
+                try:
+                    added_v6.extend(socket.inet_pton(socket.AF_INET6, peer.ip) + port_bytes)
+                except OSError:
+                    continue
+            else:
+                try:
+                    added_v4.extend(socket.inet_aton(peer.ip) + port_bytes)
+                except OSError:
+                    continue
+
+        if not added_v4 and not added_v6:
+            return
+        body: dict[bytes, bytes] = {}
+        if added_v4:
+            body[b"added"] = bytes(added_v4)
+        if added_v6:
+            body[b"added6"] = bytes(added_v6)
+        await self._send_bytes(encode_extended_message(remote_pex_id, bencode(body)))
 
     async def send_request(self, piece_index: int, begin: int, length: int) -> None:
         """Request one block of a piece from the peer."""
@@ -234,6 +301,64 @@ class PeerConnection:
                 self.bitfield.set_piece(piece_index)
             except ValueError as exc:
                 logger.debug("Malformed HAVE from %s: %s", self.address, exc)
+        elif message.message_id == MessageId.EXTENDED:
+            self._handle_extended_message(message.payload)
+
+    def _handle_extended_message(self, payload: bytes) -> None:
+        """Decode BEP 10 extended handshake, BEP 11 PEX, and BEP 9 metadata replies."""
+        try:
+            ext_id, raw_body = parse_extended_payload(payload)
+        except ValueError:
+            return
+
+        if ext_id == EXT_HANDSHAKE_ID:
+            try:
+                decoded = bdecode(raw_body)
+            except BencodeError:
+                return
+            if not isinstance(decoded, dict):
+                return
+            m_dict = decoded.get(b"m")
+            if isinstance(m_dict, dict):
+                for key, val in m_dict.items():
+                    if isinstance(key, bytes) and isinstance(val, int):
+                        self.remote_extensions[key] = val
+            meta_size = decoded.get(b"metadata_size")
+            if isinstance(meta_size, int) and meta_size > 0:
+                self.remote_metadata_size = meta_size
+
+        elif ext_id == LOCAL_EXT_UT_PEX:
+            try:
+                decoded = bdecode(raw_body)
+            except BencodeError:
+                return
+            if not isinstance(decoded, dict):
+                return
+            discovered: list[PeerAddress] = []
+            raw_v4 = decoded.get(b"added")
+            if isinstance(raw_v4, bytes):
+                try:
+                    discovered.extend(parse_compact_peers_v4(raw_v4))
+                except TrackerError:
+                    pass
+            raw_v6 = decoded.get(b"added6")
+            if isinstance(raw_v6, bytes):
+                try:
+                    discovered.extend(parse_compact_peers_v6(raw_v6))
+                except TrackerError:
+                    pass
+            for peer in discovered:
+                if peer not in self.discovered_pex_peers:
+                    self.discovered_pex_peers.append(peer)
+
+        elif ext_id == LOCAL_EXT_UT_METADATA:
+            # BEP 9 ut_metadata replies have a bencoded dict followed by raw metadata bytes.
+            try:
+                header, next_idx = bdecode_prefix(raw_body)
+                if isinstance(header, dict):
+                    self.metadata_messages.append((header, raw_body[next_idx:]))
+            except (BencodeError, IndexError):
+                pass
 
     async def read_initial_messages(self, duration: float = 1.0) -> None:
         """Briefly read post-handshake messages such as BITFIELD or initial UNCHOKE."""

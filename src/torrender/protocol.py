@@ -16,14 +16,20 @@ import time
 BLOCK_SIZE = 16 * 1024
 
 PROTOCOL_NAME = b"BitTorrent protocol"
-HANDSHAKE_RESERVED_BYTES = b"\x00" * 8
+# Byte 5 bit 0x10 advertises support for BEP 10 Extension Protocol (PEX / ut_metadata).
+HANDSHAKE_RESERVED_BYTES = b"\x00\x00\x00\x00\x00\x10\x00\x00"
 HANDSHAKE_LENGTH = 68  # 1 + 19 + 8 + 20 (info_hash) + 20 (peer_id)
 PEER_ID_LENGTH = 20
 PEER_ID_PREFIX = b"-PY0001-"
 
+# BEP 10 Extension Protocol sub-message IDs advertised in our handshake.
+EXT_HANDSHAKE_ID = 0
+LOCAL_EXT_UT_PEX = 1
+LOCAL_EXT_UT_METADATA = 2
+
 
 class MessageId(IntEnum):
-    """Standard peer wire protocol message IDs (BEP 3)."""
+    """Standard peer wire protocol message IDs (BEP 3 + BEP 10)."""
 
     CHOKE = 0
     UNCHOKE = 1
@@ -34,6 +40,7 @@ class MessageId(IntEnum):
     REQUEST = 6
     PIECE = 7
     CANCEL = 8
+    EXTENDED = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,8 +123,8 @@ def build_handshake(info_hash: bytes, peer_id: bytes) -> bytes:
     return pstrlen + PROTOCOL_NAME + HANDSHAKE_RESERVED_BYTES + info_hash + peer_id
 
 
-def parse_handshake(data: bytes, expected_info_hash: bytes) -> bytes:
-    """Validate a 68-byte peer handshake and return the remote peer's 20-byte ID."""
+def parse_handshake_full(data: bytes, expected_info_hash: bytes) -> tuple[bytes, bytes]:
+    """Validate a 68-byte handshake and return ``(reserved_bytes, remote_peer_id)``."""
     if len(data) != HANDSHAKE_LENGTH:
         raise ValueError(f"Expected {HANDSHAKE_LENGTH} handshake bytes, got {len(data)}")
 
@@ -125,11 +132,35 @@ def parse_handshake(data: bytes, expected_info_hash: bytes) -> bytes:
     if pstrlen != len(PROTOCOL_NAME) or data[1:20] != PROTOCOL_NAME:
         raise ValueError("Unsupported protocol in peer handshake")
 
+    reserved_bytes = data[20:28]
     remote_info_hash = data[28:48]
     if remote_info_hash != expected_info_hash:
         raise ValueError("Peer info_hash does not match torrent")
 
-    return data[48:68]
+    return reserved_bytes, data[48:68]
+
+
+def parse_handshake(data: bytes, expected_info_hash: bytes) -> bytes:
+    """Validate a 68-byte peer handshake and return the remote peer's 20-byte ID."""
+    _, remote_peer_id = parse_handshake_full(data, expected_info_hash)
+    return remote_peer_id
+
+
+def peer_supports_extensions(reserved_bytes: bytes) -> bool:
+    """Return True if the remote peer's handshake reserved bytes enable BEP 10."""
+    return len(reserved_bytes) == 8 and bool(reserved_bytes[5] & 0x10)
+
+
+def encode_extended_message(ext_id: int, payload: bytes) -> bytes:
+    """Encode a BEP 10 extended message (wire ID 20 + 1-byte ext ID + payload)."""
+    return encode_message(MessageId.EXTENDED, struct.pack(">B", ext_id) + payload)
+
+
+def parse_extended_payload(payload: bytes) -> tuple[int, bytes]:
+    """Extract ``(ext_id, bencoded_body)`` from an EXTENDED message payload."""
+    if not payload:
+        raise ValueError("EXTENDED payload cannot be empty")
+    return payload[0], payload[1:]
 
 
 def encode_keep_alive() -> bytes:

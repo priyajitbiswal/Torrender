@@ -114,6 +114,15 @@ def _parse_any(data: bytes, index: int) -> tuple[BencodeValue, int]:
     raise BencodeError(f"Invalid bencode token {token!r} at index {index}")
 
 
+def bdecode_prefix(data: bytes) -> tuple[BencodeValue, int]:
+    """Decode one bencoded value from the start of ``data`` and return ``(value, next_index)``."""
+    if not isinstance(data, bytes):
+        raise BencodeError("Input to bdecode_prefix must be bytes")
+    if not data:
+        raise BencodeError("Cannot decode empty input")
+    return _parse_any(data, 0)
+
+
 def bdecode(data: bytes) -> BencodeValue:
     """Decode a bencoded byte string into Python objects.
 

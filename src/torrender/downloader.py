@@ -408,6 +408,27 @@ class TorrentDownloader:
             logger.warning("Could not bind peer listener on port %d: %s", self.listen_port, exc)
             return None
 
+    async def add_peers(self, new_peers: Sequence[PeerAddress]) -> int:
+        """Enqueue newly discovered peers (from trackers, PEX, or DHT)."""
+        added = 0
+        async with self._state_lock:
+            for peer in _normalize_peers(new_peers):
+                if peer not in self._known_peers:
+                    self._known_peers.add(peer)
+                    self._peer_queue.append(peer)
+                    added += 1
+        return added
+
+    async def _flush_pex_peers(self, peer: PeerConnection) -> None:
+        """Move any PEX-discovered peers from ``peer`` into the shared queue."""
+        if not peer.discovered_pex_peers:
+            return
+        batch = list(peer.discovered_pex_peers)
+        peer.discovered_pex_peers.clear()
+        added = await self.add_peers(batch)
+        if added:
+            logger.debug("PEX from %s discovered %d new peers", peer.address, added)
+
     async def _run_peer_session(self, address: PeerAddress) -> bool:
         """Connect to ``address`` and download pieces.
 
@@ -426,12 +447,14 @@ class TorrentDownloader:
             return False
 
         await peer.read_initial_messages()
+        await self._flush_pex_peers(peer)
         self.active_peers.append(peer)
         logger.info("Connected to peer %s", address)
 
         attempted_endgame: set[int] = set()
         try:
             while not self.is_complete:
+                await self._flush_pex_peers(peer)
                 piece_index, is_endgame = await self._claim_next_piece(peer, attempted_endgame)
                 if piece_index is None:
                     # Wait briefly for HAVE updates or remaining endgame pieces.
@@ -661,11 +684,19 @@ class TorrentDownloader:
                 try:
                     tick = 0
                     while not self.is_complete and any(not task.done() for task in tasks):
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(0.5)
+                        tasks = [task for task in tasks if not task.done()]
+                        async with self._state_lock:
+                            queued = len(self._peer_queue)
+                        free_slots = self.max_peers - len(tasks)
+                        for _ in range(min(free_slots, queued)):
+                            tasks.append(asyncio.create_task(self._worker_loop()))
+
                         tick += 1
-                        if tick % 10 == 0:
+                        if tick % 2 == 0:
+                            self._log_progress()
+                        if tick % 20 == 0:
                             await self._rebalance_chokes()
-                        self._log_progress()
                 finally:
                     for task in tasks:
                         if not task.done():
