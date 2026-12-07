@@ -17,8 +17,10 @@ from torrender.peer import PeerConnection
 from torrender.protocol import (
     HANDSHAKE_LENGTH,
     MessageId,
+    RateLimiter,
     build_handshake,
     encode_message,
+    parse_byte_rate,
     parse_handshake,
 )
 from torrender.torrent import TorrentMetadata, load_torrent
@@ -262,6 +264,41 @@ class TestDownloaderEndToEnd(unittest.IsolatedAsyncioTestCase):
             finally:
                 server.close()
                 dead_server.close()
+
+    async def test_sequential_selection_and_rate_limiter(self) -> None:
+        self.assertEqual(parse_byte_rate("500K"), 500 * 1024)
+        self.assertEqual(parse_byte_rate("2M"), 2 * 1024 * 1024)
+        self.assertIsNone(parse_byte_rate(None))
+        with self.assertRaises(ValueError):
+            parse_byte_rate("0")
+
+        limiter = RateLimiter(bytes_per_second=1024 * 1024)
+        await limiter.acquire(1024)
+
+        payload = b"SeqTest!" * 4096  # 32 KiB
+        piece_length = 8 * 1024  # 4 pieces
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            metadata = _create_test_torrent(tmp, payload, piece_length)
+            dl = TorrentDownloader(
+                metadata=metadata,
+                peers=[],
+                destination=tmp / "seq.bin",
+                sequential=True,
+            )
+
+            # Peer 1 (rarest=2) has pieces 0, 1, 2; Peer 2 has pieces 1, 2, 3.
+            # Rarest-first would pick piece 0 or 3; sequential must pick lowest (0, then 1).
+            p1 = PeerConnection(PeerAddress("127.0.0.1", 6881), metadata.info_hash, dl.peer_id, 4)
+            p2 = PeerConnection(PeerAddress("127.0.0.1", 6882), metadata.info_hash, dl.peer_id, 4)
+            for idx in (0, 1, 2):
+                p1.bitfield.set_piece(idx)
+            for idx in (1, 2, 3):
+                p2.bitfield.set_piece(idx)
+            dl.active_peers = [p1, p2]
+
+            first, _ = await dl._claim_next_piece(p2, set())
+            self.assertEqual(first, 1)  # Lowest index p2 has (ignoring rarity of piece 3)
 
 
 if __name__ == "__main__":

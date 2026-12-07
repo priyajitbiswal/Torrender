@@ -16,6 +16,7 @@ from .protocol import (
     Bitfield,
     MessageId,
     PeerMessage,
+    RateLimiter,
     build_handshake,
     encode_message,
     encode_request,
@@ -202,6 +203,7 @@ class PeerConnection:
         piece_index: int,
         piece_size: int,
         block_size: int = BLOCK_SIZE,
+        rate_limiter: RateLimiter | None = None,
     ) -> bytes | None:
         """Download all blocks of ``piece_index`` and assemble them in order."""
         if not self.bitfield.has_piece(piece_index):
@@ -235,6 +237,8 @@ class PeerConnection:
                 except ValueError:
                     return None
                 if msg_index == piece_index and begin not in received_blocks:
+                    if rate_limiter is not None:
+                        await rate_limiter.acquire(len(block_data))
                     received_blocks[begin] = block_data
                     in_flight = max(0, in_flight - 1)
             else:

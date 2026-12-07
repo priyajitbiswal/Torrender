@@ -4,10 +4,12 @@ This module keeps all low-level binary packing and unpacking in one place so
 other modules can work with readable Python objects instead of raw byte offsets.
 """
 
+import asyncio
 from dataclasses import dataclass
 from enum import IntEnum
 import os
 import struct
+import time
 
 # Standard BitTorrent block size (16 KiB). Peers exchange pieces in blocks of
 # this size (except possibly the final block of a piece).
@@ -157,3 +159,73 @@ def parse_piece_payload(payload: bytes) -> tuple[int, int, bytes]:
         raise ValueError(f"PIECE payload must be at least 8 bytes, got {len(payload)}")
     piece_index, begin = struct.unpack(">II", payload[:8])
     return piece_index, begin, payload[8:]
+
+
+def parse_byte_rate(spec: str | int | None) -> int | None:
+    """Parse a human-readable byte rate like ``'500K'`` or ``'2M'`` into B/s."""
+    if spec is None:
+        return None
+    if isinstance(spec, int):
+        if spec <= 0:
+            raise ValueError("Bandwidth limit must be positive")
+        return spec
+
+    text = spec.strip().upper()
+    if not text:
+        return None
+
+    multipliers = {
+        "GIB": 1024 ** 3,
+        "GB": 1024 ** 3,
+        "G": 1024 ** 3,
+        "MIB": 1024 ** 2,
+        "MB": 1024 ** 2,
+        "M": 1024 ** 2,
+        "KIB": 1024,
+        "KB": 1024,
+        "K": 1024,
+        "B": 1,
+    }
+    for suffix, mult in multipliers.items():
+        if text.endswith(suffix):
+            number_part = text[:-len(suffix)].strip()
+            value = int(float(number_part) * mult)
+            if value <= 0:
+                raise ValueError("Bandwidth limit must be positive")
+            return value
+
+    value = int(float(text))
+    if value <= 0:
+        raise ValueError("Bandwidth limit must be positive")
+    return value
+
+
+class RateLimiter:
+    """Async token-bucket limiter for throttling download or upload bandwidth."""
+
+    def __init__(self, bytes_per_second: int) -> None:
+        if bytes_per_second <= 0:
+            raise ValueError("bytes_per_second must be positive")
+        self.rate = float(bytes_per_second)
+        self.capacity = max(self.rate, float(BLOCK_SIZE))
+        self.tokens = self.capacity
+        self._last_refill = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self, num_bytes: int) -> None:
+        """Wait if needed until ``num_bytes`` fit within the configured rate."""
+        if num_bytes <= 0:
+            return
+
+        async with self._lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last_refill)
+            self._last_refill = now
+            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+            self.tokens -= num_bytes
+
+            if self.tokens < 0:
+                delay = -self.tokens / self.rate
+                await asyncio.sleep(delay)
+                self.tokens = 0.0
+                self._last_refill = time.monotonic()

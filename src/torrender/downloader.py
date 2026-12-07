@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from .peer import PeerConnection
-from .protocol import generate_peer_id
+from .protocol import RateLimiter, generate_peer_id
 from .storage import PieceStorage
 from .torrent import TorrentMetadata, load_torrent
 from .tracker import PeerAddress, TrackerError, discover_peers
@@ -79,6 +79,8 @@ class TorrentDownloader:
         reconnect_delay: float = 2.0,
         allow_reannounce: bool = True,
         peer_refresher: Callable[[], list[PeerAddress]] | None = None,
+        sequential: bool = False,
+        max_download_rate: int | None = None,
     ) -> None:
         self.metadata = metadata
         self.peers = _normalize_peers(peers)
@@ -87,6 +89,9 @@ class TorrentDownloader:
         self.reconnect_delay = reconnect_delay
         self.allow_reannounce = allow_reannounce
         self._peer_refresher = peer_refresher
+        self.sequential = sequential
+        self.max_download_rate = max_download_rate
+        self.rate_limiter = RateLimiter(max_download_rate) if max_download_rate else None
         self.storage = PieceStorage(metadata, destination)
 
         # Shared coordinator state protected by a single lock.
@@ -132,7 +137,7 @@ class TorrentDownloader:
         Returns ``(piece_index, is_endgame)``.
         """
         async with self._state_lock:
-            # Normal mode: pick the rarest unstarted piece that this peer has.
+            # Normal mode: sequential (lowest index) or rarest-first selection.
             best_piece: int | None = None
             lowest_availability = len(self.active_peers) + 1
 
@@ -143,6 +148,10 @@ class TorrentDownloader:
                     or not peer.bitfield.has_piece(piece_index)
                 ):
                     continue
+
+                if self.sequential:
+                    best_piece = piece_index
+                    break
 
                 availability = sum(
                     1 for active in self.active_peers if active.bitfield.has_piece(piece_index)
@@ -286,7 +295,9 @@ class TorrentDownloader:
                     attempted_endgame.add(piece_index)
 
                 piece_size = self.metadata.piece_size(piece_index)
-                piece_data = await peer.download_piece(piece_index, piece_size)
+                piece_data = await peer.download_piece(
+                    piece_index, piece_size, rate_limiter=self.rate_limiter
+                )
 
                 if piece_data is None:
                     await self._release_piece(piece_index)
@@ -494,6 +505,8 @@ async def download_torrent(
     destination: str | Path,
     max_peers: int = 50,
     peer_id: bytes | None = None,
+    sequential: bool = False,
+    max_download_rate: int | None = None,
 ) -> bool:
     """Download a parsed ``TorrentMetadata`` into ``destination``."""
     downloader = TorrentDownloader(
@@ -502,6 +515,8 @@ async def download_torrent(
         destination=destination,
         max_peers=max_peers,
         peer_id=peer_id,
+        sequential=sequential,
+        max_download_rate=max_download_rate,
     )
     return await downloader.download()
 
