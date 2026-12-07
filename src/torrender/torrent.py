@@ -145,26 +145,15 @@ def _extract_files(
     raise TorrentError("Info dictionary must contain either 'length' or 'files'")
 
 
-def load_torrent(path: str | Path) -> TorrentMetadata:
-    """Read, validate, and parse a ``.torrent`` file into ``TorrentMetadata``."""
-    torrent_path = Path(path)
-    try:
-        raw_bytes = torrent_path.read_bytes()
-    except OSError as exc:
-        raise TorrentError(f"Could not read torrent file '{torrent_path}': {exc}") from exc
+def build_metadata_from_info(
+    raw_info: dict[bytes, BencodeValue],
+    announce: str | None = None,
+    announce_list: tuple[str, ...] = (),
+) -> TorrentMetadata:
+    """Validate an ``info`` dictionary and construct a ``TorrentMetadata`` object.
 
-    try:
-        decoded = bdecode(raw_bytes)
-    except BencodeError as exc:
-        raise TorrentError(f"Invalid bencode in '{torrent_path}': {exc}") from exc
-
-    if not isinstance(decoded, dict):
-        raise TorrentError("Top-level torrent data must be a dictionary")
-
-    raw_info = decoded.get(b"info")
-    if not isinstance(raw_info, dict):
-        raise TorrentError("Torrent file is missing a valid 'info' dictionary")
-
+    Shared by both ``.torrent`` file loading and BEP 9 magnet metadata exchange.
+    """
     raw_name = raw_info.get(b"name")
     if not isinstance(raw_name, bytes) or not raw_name:
         raise TorrentError("Torrent 'info' dictionary is missing 'name'")
@@ -186,13 +175,6 @@ def load_torrent(path: str | Path) -> TorrentMetadata:
     # info_hash is the SHA-1 digest of the bencoded 'info' dictionary itself.
     info_hash = hashlib.sha1(bencode(raw_info)).digest()
 
-    raw_announce = decoded.get(b"announce")
-    announce = raw_announce.decode("utf-8", errors="replace") if isinstance(raw_announce, bytes) else None
-    announce_list = _extract_announce_list(decoded)
-
-    if not announce and not announce_list:
-        raise TorrentError("Torrent file has no 'announce' or 'announce-list' URLs")
-
     return TorrentMetadata(
         name=name,
         info_hash=info_hash,
@@ -203,4 +185,35 @@ def load_torrent(path: str | Path) -> TorrentMetadata:
         announce_list=announce_list,
         files=files,
         is_multi_file=is_multi_file,
+    )
+
+
+def load_torrent(path: str | Path) -> TorrentMetadata:
+    """Read, validate, and parse a ``.torrent`` file into ``TorrentMetadata``."""
+    torrent_path = Path(path)
+    try:
+        raw_bytes = torrent_path.read_bytes()
+    except OSError as exc:
+        raise TorrentError(f"Could not read torrent file '{torrent_path}': {exc}") from exc
+
+    try:
+        decoded = bdecode(raw_bytes)
+    except BencodeError as exc:
+        raise TorrentError(f"Invalid bencode in '{torrent_path}': {exc}") from exc
+
+    if not isinstance(decoded, dict):
+        raise TorrentError("Top-level torrent data must be a dictionary")
+
+    raw_info = decoded.get(b"info")
+    if not isinstance(raw_info, dict):
+        raise TorrentError("Torrent file is missing a valid 'info' dictionary")
+
+    raw_announce = decoded.get(b"announce")
+    announce = raw_announce.decode("utf-8", errors="replace") if isinstance(raw_announce, bytes) else None
+    announce_list = _extract_announce_list(decoded)
+
+    return build_metadata_from_info(
+        raw_info=raw_info,
+        announce=announce,
+        announce_list=announce_list,
     )

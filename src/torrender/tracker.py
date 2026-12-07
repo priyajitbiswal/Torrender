@@ -1,5 +1,6 @@
 """HTTP, HTTPS, and UDP (BEP 15) BitTorrent tracker client."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -127,7 +128,8 @@ def parse_tracker_peers(response: dict[bytes, BencodeValue]) -> list[PeerAddress
 
 def _announce_http(
     tracker_url: str,
-    metadata: TorrentMetadata,
+    info_hash: bytes,
+    total_length: int,
     peer_id: bytes,
     port: int,
     numwant: int,
@@ -135,12 +137,12 @@ def _announce_http(
 ) -> list[PeerAddress]:
     """Send an HTTP/HTTPS announce request to one tracker and return its peers."""
     params: dict[str, bytes | int | str] = {
-        "info_hash": metadata.info_hash,
+        "info_hash": info_hash,
         "peer_id": peer_id,
         "port": port,
         "uploaded": 0,
         "downloaded": 0,
-        "left": metadata.total_length,
+        "left": total_length,
         "compact": 1,
         "event": "started",
         "numwant": numwant,
@@ -188,7 +190,8 @@ def _announce_http(
 
 def _announce_udp(
     tracker_url: str,
-    metadata: TorrentMetadata,
+    info_hash: bytes,
+    total_length: int,
     peer_id: bytes,
     port: int,
     numwant: int,
@@ -233,10 +236,10 @@ def _announce_udp(
                     connection_id,
                     UDP_ACTION_ANNOUNCE,
                     tx_id,
-                    metadata.info_hash,
+                    info_hash,
                     peer_id,
                     0,  # downloaded
-                    metadata.total_length,  # left
+                    total_length,  # left
                     0,  # uploaded
                     UDP_EVENT_STARTED,
                     0,  # IP address (0 = let tracker use sender IP)
@@ -269,6 +272,24 @@ def _announce_udp(
     raise TrackerError(f"UDP tracker {tracker_url} failed: {last_error}")
 
 
+def announce_info_hash(
+    tracker_url: str,
+    info_hash: bytes,
+    total_length: int,
+    peer_id: bytes,
+    port: int = 6881,
+    numwant: int = 50,
+    timeout: float = 10.0,
+) -> list[PeerAddress]:
+    """Announce a raw ``info_hash`` to one HTTP, HTTPS, or UDP tracker."""
+    scheme = urllib.parse.urlparse(tracker_url).scheme.lower()
+    if scheme in {"http", "https"}:
+        return _announce_http(tracker_url, info_hash, total_length, peer_id, port, numwant, timeout)
+    if scheme == "udp":
+        return _announce_udp(tracker_url, info_hash, total_length, peer_id, port, numwant, timeout)
+    raise TrackerError(f"Unsupported tracker protocol '{scheme}' in {tracker_url}")
+
+
 def announce_to_tracker(
     tracker_url: str,
     metadata: TorrentMetadata,
@@ -278,32 +299,38 @@ def announce_to_tracker(
     timeout: float = 10.0,
 ) -> list[PeerAddress]:
     """Send an announce request to one HTTP, HTTPS, or UDP tracker."""
-    scheme = urllib.parse.urlparse(tracker_url).scheme.lower()
-    if scheme in {"http", "https"}:
-        return _announce_http(tracker_url, metadata, peer_id, port, numwant, timeout)
-    if scheme == "udp":
-        return _announce_udp(tracker_url, metadata, peer_id, port, numwant, timeout)
-    raise TrackerError(f"Unsupported tracker protocol '{scheme}' in {tracker_url}")
+    return announce_info_hash(
+        tracker_url=tracker_url,
+        info_hash=metadata.info_hash,
+        total_length=metadata.total_length,
+        peer_id=peer_id,
+        port=port,
+        numwant=numwant,
+        timeout=timeout,
+    )
 
 
-def discover_peers(
-    metadata: TorrentMetadata,
+def discover_peers_from_trackers(
+    trackers: Sequence[str],
+    info_hash: bytes,
+    total_length: int = 0,
     peer_id: bytes | None = None,
     port: int = 6881,
     numwant: int = 50,
     timeout: float = 10.0,
 ) -> list[PeerAddress]:
-    """Query trackers in ``metadata`` until peers are found, falling back across tiers."""
+    """Query a sequence of tracker URLs until peers are found."""
     effective_peer_id = peer_id or generate_peer_id()
     all_peers: list[PeerAddress] = []
     errors: list[str] = []
 
-    for tracker_url in metadata.trackers:
+    for tracker_url in trackers:
         logger.info("Announcing to tracker: %s", tracker_url)
         try:
-            peers = announce_to_tracker(
+            peers = announce_info_hash(
                 tracker_url=tracker_url,
-                metadata=metadata,
+                info_hash=info_hash,
+                total_length=total_length,
                 peer_id=effective_peer_id,
                 port=port,
                 numwant=numwant,
@@ -321,6 +348,25 @@ def discover_peers(
         raise TrackerError("; ".join(errors))
 
     return list(dict.fromkeys(all_peers))
+
+
+def discover_peers(
+    metadata: TorrentMetadata,
+    peer_id: bytes | None = None,
+    port: int = 6881,
+    numwant: int = 50,
+    timeout: float = 10.0,
+) -> list[PeerAddress]:
+    """Query trackers in ``metadata`` until peers are found, falling back across tiers."""
+    return discover_peers_from_trackers(
+        trackers=metadata.trackers,
+        info_hash=metadata.info_hash,
+        total_length=metadata.total_length,
+        peer_id=peer_id,
+        port=port,
+        numwant=numwant,
+        timeout=timeout,
+    )
 
 
 def get_peers_from_tracker(
