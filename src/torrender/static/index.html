@@ -47,9 +47,15 @@
       color: var(--muted); margin-bottom: 12px;
     }
     .launch-row {
-      display: grid; grid-template-columns: 2fr 1.5fr 110px auto; gap: 10px;
+      display: grid; grid-template-columns: 2fr 1.3fr 100px 110px auto; gap: 10px;
       align-items: end;
     }
+    .options-row {
+      display: flex; flex-wrap: wrap; gap: 18px; margin-top: 10px;
+      font-size: 0.85rem; color: var(--muted);
+    }
+    .options-row label { display: flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
+    .options-row input[type="checkbox"] { width: auto; }
     @media (max-width: 760px) { .launch-row { grid-template-columns: 1fr; } }
     label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
     input, select, button {
@@ -63,12 +69,12 @@
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .stats-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
       gap: 12px; margin-bottom: 14px;
     }
     .stat { background: #0f172a; padding: 12px; border-radius: 8px; }
     .stat-label { font-size: 0.78rem; color: var(--muted); }
-    .stat-value { font-size: 1.2rem; font-weight: 700; margin-top: 2px; }
+    .stat-value { font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
     .progress-track {
       height: 12px; background: #0f172a; border-radius: 999px;
       overflow: hidden; border: 1px solid var(--border);
@@ -116,21 +122,32 @@
 
     <section class="card">
       <h2>Start Download</h2>
-      <form id="startForm" class="launch-row">
-        <div>
-          <label for="torrentPath">Torrent File (.torrent)</label>
-          <input id="torrentPath" list="torrentSuggestions" placeholder="torrents/example.torrent" required>
-          <datalist id="torrentSuggestions"></datalist>
+      <form id="startForm">
+        <div class="launch-row">
+          <div>
+            <label for="torrentPath">Torrent File (.torrent) or Magnet Link (magnet:?)</label>
+            <input id="torrentPath" list="torrentSuggestions" placeholder="torrents/example.torrent or magnet:?xt=urn:btih:..." required>
+            <datalist id="torrentSuggestions"></datalist>
+          </div>
+          <div>
+            <label for="outputPath">Output Path (optional)</label>
+            <input id="outputPath" placeholder="Defaults to torrent name">
+          </div>
+          <div>
+            <label for="maxPeers">Max Peers</label>
+            <input id="maxPeers" type="number" min="1" max="200" value="50">
+          </div>
+          <div>
+            <label for="maxSpeed">Max Speed</label>
+            <input id="maxSpeed" placeholder="e.g. 2M">
+          </div>
+          <button id="startBtn" type="submit">Start</button>
         </div>
-        <div>
-          <label for="outputPath">Output Path (optional)</label>
-          <input id="outputPath" placeholder="Defaults to torrent name">
+        <div class="options-row">
+          <label><input id="optSequential" type="checkbox"> Sequential (streaming)</label>
+          <label><input id="optSeed" type="checkbox"> Seed after completion</label>
+          <label><input id="optDht" type="checkbox" checked> Use DHT (BEP 5)</label>
         </div>
-        <div>
-          <label for="maxPeers">Max Peers</label>
-          <input id="maxPeers" type="number" min="1" max="200" value="50">
-        </div>
-        <button id="startBtn" type="submit">Start</button>
       </form>
       <div id="errorBanner" class="error-banner"></div>
     </section>
@@ -140,7 +157,8 @@
       <div class="stats-grid">
         <div class="stat"><div class="stat-label">Progress</div><div id="statPercent" class="stat-value">0.0%</div></div>
         <div class="stat"><div class="stat-label">Pieces</div><div id="statPieces" class="stat-value">0 / 0</div></div>
-        <div class="stat"><div class="stat-label">Speed</div><div id="statSpeed" class="stat-value">0 B/s</div></div>
+        <div class="stat"><div class="stat-label">Download Speed</div><div id="statSpeed" class="stat-value">0 B/s</div></div>
+        <div class="stat"><div class="stat-label">Upload Speed</div><div id="statUpSpeed" class="stat-value">0 B/s</div></div>
         <div class="stat"><div class="stat-label">ETA</div><div id="statEta" class="stat-value">--</div></div>
         <div class="stat"><div class="stat-label">Active Peers</div><div id="statPeers" class="stat-value">0</div></div>
         <div class="stat"><div class="stat-label">Total Size</div><div id="statSize" class="stat-value">0 MiB</div></div>
@@ -229,6 +247,7 @@
       document.getElementById("statPercent").textContent = `${data.percent.toFixed(1)}%`;
       document.getElementById("statPieces").textContent = `${data.completed_count} / ${data.num_pieces}`;
       document.getElementById("statSpeed").textContent = data.speed_text;
+      document.getElementById("statUpSpeed").textContent = data.upload_speed_text || "0 B/s";
       document.getElementById("statEta").textContent = data.eta_text;
       document.getElementById("statPeers").textContent = String(data.active_peers.length);
       document.getElementById("statSize").textContent = formatBytes(data.total_length);
@@ -276,6 +295,10 @@
         torrent_file: document.getElementById("torrentPath").value.trim(),
         output: document.getElementById("outputPath").value.trim() || null,
         max_peers: Number(document.getElementById("maxPeers").value) || 50,
+        max_speed: document.getElementById("maxSpeed").value.trim() || null,
+        sequential: document.getElementById("optSequential").checked,
+        seed: document.getElementById("optSeed").checked,
+        use_dht: document.getElementById("optDht").checked,
       };
       const res = await fetch("/api/start", {
         method: "POST",

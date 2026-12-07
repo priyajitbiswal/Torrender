@@ -13,11 +13,13 @@ from pathlib import Path
 import time
 from typing import Any
 
+from .dht import discover_peers_via_dht_async
+from .magnet import fetch_metadata_from_peers, is_magnet_uri, parse_magnet_uri
 from .peer import PeerConnection
 from .protocol import Bitfield, MessageId, RateLimiter, generate_peer_id, parse_request_payload
 from .storage import PieceStorage
 from .torrent import TorrentMetadata, load_torrent
-from .tracker import PeerAddress, TrackerError, discover_peers
+from .tracker import PeerAddress, TrackerError, discover_peers, discover_peers_from_trackers
 
 logger = logging.getLogger(__name__)
 
@@ -547,14 +549,7 @@ class TorrentDownloader:
             logger.debug("Tracker re-announce failed: %s", exc)
             return 0
 
-        added = 0
-        async with self._state_lock:
-            for peer in _normalize_peers(fresh_peers):
-                if peer not in self._known_peers:
-                    self._known_peers.add(peer)
-                    self._peer_queue.append(peer)
-                    added += 1
-
+        added = await self.add_peers(fresh_peers)
         if added:
             logger.info("Re-announce discovered %d new peers", added)
         return added
@@ -720,6 +715,75 @@ class TorrentDownloader:
                 server.close()
                 await server.wait_closed()
                 self._peer_server = None
+
+
+async def resolve_source_and_peers(
+    source: str | Path,
+    peer_id: bytes | None = None,
+    port: int = 6881,
+    numwant: int = 50,
+    use_dht: bool = True,
+) -> tuple[TorrentMetadata, list[PeerAddress]]:
+    """Load metadata and initial peers from either a ``.torrent`` path or ``magnet:?`` URI."""
+    effective_peer_id = peer_id or generate_peer_id()
+    source_text = str(source).strip()
+
+    if is_magnet_uri(source_text):
+        magnet = parse_magnet_uri(source_text)
+        peers: list[PeerAddress] = []
+        if magnet.trackers:
+            try:
+                peers.extend(
+                    await asyncio.to_thread(
+                        discover_peers_from_trackers,
+                        magnet.trackers,
+                        magnet.info_hash,
+                        0,
+                        effective_peer_id,
+                        port,
+                        numwant,
+                    )
+                )
+            except TrackerError as exc:
+                logger.warning("Magnet tracker announce failed: %s", exc)
+
+        if use_dht and len(peers) < numwant:
+            dht_peers = await discover_peers_via_dht_async(
+                magnet.info_hash, max_peers=numwant
+            )
+            peers = list(dict.fromkeys(peers + dht_peers))
+
+        metadata = await fetch_metadata_from_peers(
+            magnet, peers, peer_id=effective_peer_id
+        )
+        return metadata, peers
+
+    metadata = load_torrent(source)
+    peers = []
+    tracker_error: TrackerError | None = None
+    if metadata.trackers:
+        try:
+            peers = await asyncio.to_thread(
+                discover_peers,
+                metadata,
+                effective_peer_id,
+                port,
+                numwant,
+            )
+        except TrackerError as exc:
+            tracker_error = exc
+            logger.warning("Tracker announce failed: %s", exc)
+
+    if use_dht and len(peers) < 10:
+        dht_peers = await discover_peers_via_dht_async(
+            metadata.info_hash, max_peers=numwant
+        )
+        peers = list(dict.fromkeys(peers + dht_peers))
+
+    if not peers and tracker_error is not None:
+        raise tracker_error
+
+    return metadata, peers
 
 
 async def download_torrent(

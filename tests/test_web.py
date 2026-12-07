@@ -72,15 +72,20 @@ class TestWebDashboard(unittest.TestCase):
     def test_start_endpoint_rejects_missing_torrent(self) -> None:
         state = DownloadSessionState()
         with DashboardServer(state, port=0) as server:
-            req = urllib.request.Request(
-                f"{server.url}/api/start",
-                data=json.dumps({"torrent_file": ""}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=3.0)
-            self.assertEqual(ctx.exception.code, 400)
+            for payload in (
+                {"torrent_file": ""},
+                {"torrent_file": "magnet:?xt=urn:btih:badhash"},
+                {"torrent_file": "torrents/ubuntu-25.10-live-server-amd64.iso.torrent", "max_speed": "-5"},
+            ):
+                req = urllib.request.Request(
+                    f"{server.url}/api/start",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3.0)
+                self.assertEqual(ctx.exception.code, 400)
 
 
 if __name__ == "__main__":
