@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Torrender — BitTorrent Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 24px;
+    }
+    .container { max-width: 1040px; margin: 0 auto; display: grid; gap: 18px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 12px;
+    }
+    h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.02em; }
+    .badge {
+      padding: 4px 12px; border-radius: 999px; font-size: 0.8rem;
+      font-weight: 600; text-transform: uppercase; background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .badge.downloading { color: var(--accent); border-color: var(--accent); }
+    .badge.completed { color: var(--green); border-color: var(--green); }
+    .badge.failed { color: var(--red); border-color: var(--red); }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px;
+    }
+    .card h2 {
+      font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--muted); margin-bottom: 12px;
+    }
+    .launch-row {
+      display: grid; grid-template-columns: 2fr 1.5fr 110px auto; gap: 10px;
+      align-items: end;
+    }
+    @media (max-width: 760px) { .launch-row { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    input, select, button {
+      width: 100%; padding: 9px 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: #0f172a; color: var(--text);
+      font-size: 0.9rem;
+    }
+    button {
+      background: var(--accent); color: #0f172a; font-weight: 700;
+      border: none; cursor: pointer; width: auto; padding: 9px 18px;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px; margin-bottom: 14px;
+    }
+    .stat { background: #0f172a; padding: 12px; border-radius: 8px; }
+    .stat-label { font-size: 0.78rem; color: var(--muted); }
+    .stat-value { font-size: 1.2rem; font-weight: 700; margin-top: 2px; }
+    .progress-track {
+      height: 12px; background: #0f172a; border-radius: 999px;
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .progress-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.3s ease;
+    }
+    .legend {
+      display: flex; gap: 16px; font-size: 0.8rem; color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .dot {
+      display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+      margin-right: 6px; vertical-align: middle;
+    }
+    canvas {
+      width: 100%; height: 120px; display: block; border-radius: 8px;
+      background: #0f172a; border: 1px solid var(--border);
+    }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    @media (max-width: 760px) { .two-col { grid-template-columns: 1fr; } }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td {
+      text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .scroll-box { max-height: 240px; overflow-y: auto; }
+    .error-banner {
+      margin-top: 10px; color: #fecaca; background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--red); padding: 8px 12px; border-radius: 8px;
+      font-size: 0.88rem; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Torrender Dashboard</h1>
+        <div id="torrentName" style="color: var(--muted); font-size: 0.92rem;">No active torrent</div>
+      </div>
+      <span id="statusBadge" class="badge">idle</span>
+    </header>
+
+    <section class="card">
+      <h2>Start Download</h2>
+      <form id="startForm" class="launch-row">
+        <div>
+          <label for="torrentPath">Torrent File (.torrent)</label>
+          <input id="torrentPath" list="torrentSuggestions" placeholder="torrents/example.torrent" required>
+          <datalist id="torrentSuggestions"></datalist>
+        </div>
+        <div>
+          <label for="outputPath">Output Path (optional)</label>
+          <input id="outputPath" placeholder="Defaults to torrent name">
+        </div>
+        <div>
+          <label for="maxPeers">Max Peers</label>
+          <input id="maxPeers" type="number" min="1" max="200" value="50">
+        </div>
+        <button id="startBtn" type="submit">Start</button>
+      </form>
+      <div id="errorBanner" class="error-banner"></div>
+    </section>
+
+    <section class="card">
+      <h2>Transfer Overview</h2>
+      <div class="stats-grid">
+        <div class="stat"><div class="stat-label">Progress</div><div id="statPercent" class="stat-value">0.0%</div></div>
+        <div class="stat"><div class="stat-label">Pieces</div><div id="statPieces" class="stat-value">0 / 0</div></div>
+        <div class="stat"><div class="stat-label">Speed</div><div id="statSpeed" class="stat-value">0 B/s</div></div>
+        <div class="stat"><div class="stat-label">ETA</div><div id="statEta" class="stat-value">--</div></div>
+        <div class="stat"><div class="stat-label">Active Peers</div><div id="statPeers" class="stat-value">0</div></div>
+        <div class="stat"><div class="stat-label">Total Size</div><div id="statSize" class="stat-value">0 MiB</div></div>
+      </div>
+      <div class="progress-track"><div id="progressBar" class="progress-fill"></div></div>
+    </section>
+
+    <section class="card">
+      <h2>Piece Map</h2>
+      <div class="legend">
+        <span><span class="dot" style="background:#22c55e;"></span>Verified on disk</span>
+        <span><span class="dot" style="background:#f59e0b;"></span>In progress</span>
+        <span><span class="dot" style="background:#1e293b;"></span>Missing</span>
+      </div>
+      <canvas id="pieceCanvas" width="960" height="120"></canvas>
+    </section>
+
+    <div class="two-col">
+      <section class="card">
+        <h2>Connected Peers</h2>
+        <div class="scroll-box">
+          <table>
+            <thead><tr><th>Address</th><th>Pieces</th><th>State</th></tr></thead>
+            <tbody id="peersBody"><tr><td colspan="3" style="color:var(--muted);">No connected peers</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Files</h2>
+        <div class="scroll-box">
+          <table>
+            <thead><tr><th>Path</th><th>Size</th></tr></thead>
+            <tbody id="filesBody"><tr><td colspan="2" style="color:var(--muted);">No torrent loaded</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const escapeHtml = (str) =>
+      String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const formatBytes = (bytes) => {
+      if (!bytes) return "0 B";
+      const units = ["B", "KiB", "MiB", "GiB"];
+      let idx = 0;
+      let val = bytes;
+      while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+      return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+    };
+
+    const drawPieceMap = (states) => {
+      const canvas = document.getElementById("pieceCanvas");
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (!states || states.length === 0) return;
+
+      const total = states.length;
+      const cols = Math.min(total, 120);
+      const rows = Math.ceil(total / cols);
+      const cellW = canvas.width / cols;
+      const cellH = canvas.height / rows;
+      const colors = ["#1e293b", "#f59e0b", "#22c55e"];
+
+      for (let i = 0; i < total; i++) {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        ctx.fillStyle = colors[states[i]] || colors[0];
+        ctx.fillRect(col * cellW, row * cellH, Math.max(1, cellW - 0.5), Math.max(1, cellH - 0.5));
+      }
+    };
+
+    const renderStatus = (data) => {
+      const badge = document.getElementById("statusBadge");
+      badge.textContent = data.status;
+      badge.className = `badge ${data.status}`;
+
+      document.getElementById("torrentName").textContent = data.name || "No active torrent";
+      document.getElementById("statPercent").textContent = `${data.percent.toFixed(1)}%`;
+      document.getElementById("statPieces").textContent = `${data.completed_count} / ${data.num_pieces}`;
+      document.getElementById("statSpeed").textContent = data.speed_text;
+      document.getElementById("statEta").textContent = data.eta_text;
+      document.getElementById("statPeers").textContent = String(data.active_peers.length);
+      document.getElementById("statSize").textContent = formatBytes(data.total_length);
+      document.getElementById("progressBar").style.width = `${data.percent}%`;
+
+      const errEl = document.getElementById("errorBanner");
+      if (data.error) {
+        errEl.textContent = data.error;
+        errEl.style.display = "block";
+      } else {
+        errEl.style.display = "none";
+      }
+
+      const suggestions = document.getElementById("torrentSuggestions");
+      if (suggestions.children.length === 0 && data.available_torrents) {
+        data.available_torrents.forEach((path) => {
+          const opt = document.createElement("option");
+          opt.value = path;
+          suggestions.appendChild(opt);
+        });
+      }
+
+      const peersBody = document.getElementById("peersBody");
+      peersBody.innerHTML = data.active_peers.length
+        ? data.active_peers.map((p) =>
+            `<tr><td>${escapeHtml(p.address)}</td><td>${p.available_pieces}</td><td>${p.choking ? "choked" : "unchoked"}</td></tr>`
+          ).join("")
+        : `<tr><td colspan="3" style="color:var(--muted);">No connected peers</td></tr>`;
+
+      const filesBody = document.getElementById("filesBody");
+      filesBody.innerHTML = data.files.length
+        ? data.files.slice(0, 100).map((f) =>
+            `<tr><td>${escapeHtml(f.path)}</td><td>${formatBytes(f.length)}</td></tr>`
+          ).join("")
+        : `<tr><td colspan="2" style="color:var(--muted);">No torrent loaded</td></tr>`;
+
+      drawPieceMap(data.piece_states);
+      const running = data.status === "downloading" || data.status === "discovering";
+      document.getElementById("startBtn").disabled = running;
+    };
+
+    document.getElementById("startForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = {
+        torrent_file: document.getElementById("torrentPath").value.trim(),
+        output: document.getElementById("outputPath").value.trim() || null,
+        max_peers: Number(document.getElementById("maxPeers").value) || 50,
+      };
+      const res = await fetch("/api/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        const errEl = document.getElementById("errorBanner");
+        errEl.textContent = err.error || "Failed to start download";
+        errEl.style.display = "block";
+      }
+      refresh();
+    });
+
+    const refresh = async () => {
+      try {
+        const res = await fetch("/api/status");
+        if (res.ok) renderStatus(await res.json());
+      } catch (_) {}
+    };
+
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>

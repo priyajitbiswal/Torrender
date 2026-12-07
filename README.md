@@ -1,122 +1,101 @@
 # Torrender
 
-A lightweight BitTorrent client written in Python from scratch. No external dependencies — built entirely on Python's standard library to demonstrate the core mechanics of the BitTorrent protocol.
-
-**Successfully tested** — downloaded a 2.1 GB Ubuntu Server ISO from 17 concurrent peers.
+A lightweight, educational BitTorrent client written in Python from scratch using **only the Python standard library** — including a CLI and a built-in web dashboard.
 
 ---
 
 ## Features
 
-- **Bencode codec** — full encoder/decoder for `.torrent` file parsing
-- **HTTP tracker support** — announces to trackers (HTTP & HTTPS) and parses compact peer lists
-- **BitTorrent protocol** — complete handshake, message framing, and wire protocol implementation
-- **Async multi-peer downloads** — connects to dozens of peers simultaneously using `asyncio`
-- **Piece verification** — SHA-1 hash check on every downloaded piece
-- **Concurrent piece scheduling** — distributes work across peers with lock-based coordination
-- **Connection resilience** — handles dropped connections, timeouts, and network interruptions gracefully
-- **IPv6 support** — works with both IPv4 and IPv6 peers
+- **Bencode codec** — clean encoder/decoder with strict spec validation (`BencodeError`, `bool` guard, leading-zero checks)
+- **Torrent metadata parser** — parses single-file and multi-file `.torrent` files into a unified `TorrentMetadata` model with path-traversal protection
+- **HTTP, HTTPS & UDP (BEP 15) tracker support** — supports `announce`, `announce-list` fallback, `udp://` trackers, compact IPv4 (`peers`), compact IPv6 (`peers6`), and dictionary peer lists
+- **Async multi-peer downloads** — connects concurrently with `asyncio`, handles `BITFIELD`, `HAVE`, `CHOKE`/`UNCHOKE`, self-connection rejection, and 16-block pipelined requests
+- **Rarest-first & endgame scheduling** — prioritizes pieces held by the fewest peers and shares final in-flight pieces across workers in endgame mode
+- **Resilient peer pool** — reconnects dropped working peers with backoff and re-announces to trackers if the peer pool runs dry
+- **Direct-to-disk storage & resume** — writes verified pieces straight to disk at exact byte offsets (low RAM usage) and verifies existing pieces on startup to resume interrupted downloads
+- **Built-in Web Dashboard (`--web`)** — zero-dependency browser UI showing live progress, speed, ETA, piece map visualization, connected peers, file list, and interactive download launching
+- **CLI with `argparse`** — pass any `.torrent` file, output destination, peer limit, web flags, and verbose logging flag
 
 ---
 
 ## Project Structure
 
-```
+```text
 torrender/
-├── pyproject.toml              # Project config & CLI entry point
-├── .gitignore
+├── pyproject.toml
 ├── README.md
-├── torrents/                   # .torrent files
-└── src/torrender/              # Package source
+├── DOCUMENTATION.md
+├── torrents/
+├── tests/
+│   ├── test_bencode.py         # Bencode codec unit tests
+│   ├── test_downloader.py      # Mock-peer end-to-end, reconnect & endgame tests
+│   ├── test_protocol.py        # Handshake, message framing & bitfield tests
+│   ├── test_storage.py         # Disk I/O, multi-file & resume tests
+│   ├── test_torrent.py         # .torrent metadata & safety tests
+│   ├── test_tracker.py         # HTTP/UDP tracker & IPv4/IPv6 peer tests
+│   └── test_web.py             # Web dashboard server & API tests
+└── src/torrender/
     ├── __init__.py             # Public API exports
-    ├── cli.py                  # CLI entry point
-    ├── protocol.py             # Shared constants (message IDs, block size)
     ├── bencode.py              # Bencode encoder/decoder
-    ├── tracker.py              # Tracker communication & peer discovery
-    ├── peer.py                 # Synchronous single-peer downloader
-    └── downloader.py           # Async multi-peer concurrent downloader
+    ├── protocol.py             # Wire message IDs, Bitfield, binary codecs
+    ├── torrent.py              # .torrent parser & SHA-1 verification
+    ├── tracker.py              # HTTP/HTTPS/UDP tracker announce & peer discovery
+    ├── storage.py              # Direct-to-disk single/multi-file storage & resume
+    ├── peer.py                 # Async TCP peer session & block pipelining
+    ├── downloader.py           # Concurrent multi-peer download coordinator
+    ├── web.py                  # Built-in HTTP dashboard server & JSON API
+    ├── static/
+    │   └── index.html          # Browser dashboard UI (piece map, peers, stats)
+    └── cli.py                  # argparse CLI entry point
 ```
 
 ---
 
-## Setup
+## Setup & Usage
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.13+.
 
 ```bash
-# Clone and install
+# Install / sync editable package
 uv sync
 
-# Download a torrent
-uv run torrender
+# Download a torrent via CLI (saves to ./<torrent_name> by default)
+uv run torrender torrents/ubuntu-25.10-live-server-amd64.iso.torrent
 
-# Parse a .torrent file
-uv run python -c "
-from torrender import bdecode
-with open('torrents/ubuntu-25.10-live-server-amd64.iso.torrent', 'rb') as f:
-    data = bdecode(f.read())
-info = data[b'info']
-print('Name:', info[b'name'].decode())
-print('Size:', info[b'length'] // 1024 // 1024, 'MB')
-print('Pieces:', len(info[b'pieces']) // 20)
-print('Tracker:', data[b'announce'].decode())
-"
+# Specify custom output path, peer limit, and verbose logging
+uv run torrender torrents/ubuntu-25.10-live-server-amd64.iso.torrent -o ubuntu.iso -p 50 -v
 
-# Use the bencode library
-uv run python -c "
-from torrender import bdecode, bencode
-encoded = bencode({'hello': b'world', 'num': 42})
-print('Encoded:', encoded)
-print('Decoded:', bdecode(encoded))
-"
+# Download with the live web dashboard at http://127.0.0.1:8080
+uv run torrender torrents/ubuntu-25.10-live-server-amd64.iso.torrent --web
+
+# Launch the web dashboard alone and start downloads from the browser
+uv run torrender --web --web-port 8080
+
+# Run the unit test suite
+uv run python -m unittest discover -s tests -v
 ```
 
-To download a different torrent, update `TORRENT_FILE` and `OUTPUT_FILE` in `src/torrender/cli.py`.
+### Using the Library in Python
 
----
+```python
+from torrender import load_torrent, bdecode, bencode
 
-## How It Works
+meta = load_torrent("torrents/ubuntu-25.10-live-server-amd64.iso.torrent")
+print("Name:", meta.name)
+print("Size (MiB):", meta.total_length // (1024 * 1024))
+print("Pieces:", meta.num_pieces)
+print("Trackers:", meta.trackers)
 
+encoded = bencode({"hello": b"world", "num": 42})
+print("Encoded:", encoded)
+print("Decoded:", bdecode(encoded))
 ```
-┌─────────────┐     ┌──────────┐      ┌───────────────┐      ┌──────────┐
-│ .torrent    │────▶│ Tracker  │────▶│ Peer Workers  │────▶│ Output   │
-│ file        │     │ announce │      │ (async x50)   │      │ file     │
-│ (bencode)   │     │ (HTTP/S) │      │ download +    │      │ (joined  │
-│             │     │          │      │ verify pieces │      │  pieces) │
-└─────────────┘     └──────────┘      └───────────────┘      └──────────┘
-```
-
-1. **Parse** the `.torrent` file using the bencode decoder
-2. **Announce** to the tracker with the info_hash to get a peer list
-3. **Connect** to peers, perform the BitTorrent handshake
-4. **Download** pieces concurrently from multiple peers
-5. **Verify** each piece against its SHA-1 hash
-6. **Assemble** all verified pieces and write the complete file
-
----
-
-## Module Overview
-
-| Module | Purpose |
-|--------|---------|
-| `bencode.py` | Decode/encode the bencode format used by `.torrent` files |
-| `protocol.py` | Shared constants — message IDs, block size, protocol string, client ID |
-| `tracker.py` | HTTP/HTTPS tracker announce, compact & dictionary peer list parsing |
-| `peer.py` | Synchronous peer — TCP handshake, message handling, single-peer download |
-| `downloader.py` | Async engine — concurrent peer workers, piece scheduling, hash verification |
-| `cli.py` | Entry point — connects tracker → peers → download → file |
 
 ---
 
 ## Limitations
 
-- **No resume support** — interrupted downloads start from scratch
-- **Single-file torrents only** — multi-file torrents are parsed but not written correctly
-- **All pieces held in memory** — file is written only after 100% completion
-- **HTTP trackers only** — no UDP tracker protocol
-- **No seeding** — download only, does not upload to other peers
-- **No DHT** — relies entirely on the tracker for peer discovery
-
----
+- **Download-only** — does not upload/seed pieces to other peers yet
+- **No DHT or PEX** — peer discovery relies on HTTP/HTTPS/UDP tracker announces
 
 > Built for learning. Not for production use.

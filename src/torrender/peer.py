@@ -1,258 +1,255 @@
-"""Synchronous single-peer BitTorrent downloader."""
+"""Asynchronous BitTorrent peer wire protocol client.
 
-import socket
-import struct
-import hashlib
-import time
-from .bencode import bdecode, bencode
+Each ``PeerConnection`` manages a single TCP connection to one remote peer:
+connecting, performing the 68-byte handshake, tracking piece availability
+(via ``BITFIELD`` and ``HAVE``), and downloading individual pieces in 16 KiB
+pipelined blocks.
+"""
+
+import asyncio
+from collections import deque
+import logging
+
 from .protocol import (
-    MSG_CHOKE, MSG_UNCHOKE, MSG_INTERESTED, MSG_HAVE,
-    MSG_BITFIELD, MSG_REQUEST, MSG_PIECE,
-    BLOCK_SIZE, PROTOCOL_STRING,
+    BLOCK_SIZE,
+    HANDSHAKE_LENGTH,
+    Bitfield,
+    MessageId,
+    PeerMessage,
+    build_handshake,
+    encode_message,
+    encode_request,
+    parse_handshake,
+    parse_have_payload,
+    parse_piece_payload,
 )
+from .tracker import PeerAddress
+
+logger = logging.getLogger(__name__)
+
+# Maximum number of block requests kept in flight to a single peer at once.
+MAX_PIPELINED_REQUESTS = 16
+
+# Upper bound on incoming message length (4 MiB) to guard against bad frames.
+MAX_MESSAGE_LENGTH = 4 * 1024 * 1024
 
 
-class BitTorrentPeer:
-    """Handles communication with a single BitTorrent peer."""
+class PeerConnection:
+    """Async wire-protocol session with one BitTorrent peer."""
 
-    def __init__(self, ip, port, info_hash, peer_id, timeout=5):
-        self.ip = ip
-        self.port = port
+    def __init__(
+        self,
+        address: PeerAddress,
+        info_hash: bytes,
+        peer_id: bytes,
+        num_pieces: int,
+        timeout: float = 10.0,
+    ) -> None:
+        self.address = address
         self.info_hash = info_hash
         self.peer_id = peer_id
         self.timeout = timeout
-        self.socket = None
+
+        self.bitfield = Bitfield(num_pieces)
         self.peer_choking = True
-        self.interested = False
-        self.bitfield = None
+        self.am_interested = False
+        self.connected = False
+        self.remote_peer_id: bytes | None = None
 
-    @property
-    def addr(self):
-        return f"{self.ip}:{self.port}"
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
 
-    def connect(self):
-        """Establish TCP connection to peer."""
+    async def connect(self) -> bool:
+        """Open a TCP connection to the peer. Returns True on success."""
         try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(self.timeout)
-            self.socket.connect((self.ip, self.port))
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(self.address.ip, self.address.port),
+                timeout=self.timeout,
+            )
+            self.connected = True
             return True
-        except Exception as e:
-            print(f"Failed to connect to {self.addr} - {e}")
+        except (OSError, TimeoutError) as exc:
+            logger.debug("Could not connect to %s: %s", self.address, exc)
             return False
 
-    def handshake(self):
-        """
-        Perform BitTorrent handshake.
-        Format: <pstrlen><pstr><reserved 8 bytes><info_hash 20 bytes><peer_id 20 bytes>
-        """
-        pstrlen = struct.pack("B", len(PROTOCOL_STRING))
-        msg = pstrlen + PROTOCOL_STRING + b'\x00' * 8 + self.info_hash + self.peer_id
-
-        try:
-            self.socket.send(msg)
-            response = self._recv_exact(68)
-
-            if response[0] != 19 or response[1:20] != PROTOCOL_STRING:
-                print(f"Invalid handshake from {self.addr}")
-                return False
-            if response[28:48] != self.info_hash:
-                print(f"Info hash mismatch from {self.addr}")
-                return False
-
-            print(f"Handshake successful with {self.addr}")
-            return True
-        except Exception as e:
-            print(f"Handshake failed with {self.addr} - {e}")
+    async def handshake(self) -> bool:
+        """Exchange and validate the 68-byte BitTorrent handshake."""
+        if self._reader is None or self._writer is None:
             return False
 
-    def _recv_exact(self, n):
-        """Receive exactly n bytes from socket."""
-        data = b''
-        while len(data) < n:
-            chunk = self.socket.recv(n - len(data))
-            if not chunk:
-                raise ConnectionError("Connection closed by peer")
-            data += chunk
-        return data
-
-    def send_interested(self):
-        """Send 'interested' message (id=2) to peer."""
-        self.socket.send(struct.pack(">IB", 1, MSG_INTERESTED))
-        self.interested = True
-        print(f"Sent interested to {self.addr}")
-
-    def send_request(self, piece_index, begin, length):
-        """Send block request (id=6) to peer."""
-        self.socket.send(struct.pack(">IBIII", 13, MSG_REQUEST, piece_index, begin, length))
-
-    def receive_message(self):
-        """Receive and parse a peer message. Returns (msg_id, payload) or (None, None)."""
+        outgoing = build_handshake(self.info_hash, self.peer_id)
         try:
-            length = struct.unpack(">I", self._recv_exact(4))[0]
-            if length == 0:  # keep-alive
-                return None, None
+            self._writer.write(outgoing)
+            await self._writer.drain()
 
-            msg_id = struct.unpack("B", self._recv_exact(1))[0]
-            payload = self._recv_exact(length - 1) if length > 1 else b''
-            return msg_id, payload
-        except socket.timeout:
-            return None, None
-        except Exception as e:
-            print(f"Error receiving message: {e}")
-            return None, None
+            incoming = await asyncio.wait_for(
+                self._reader.readexactly(HANDSHAKE_LENGTH),
+                timeout=self.timeout,
+            )
+            remote_peer_id = parse_handshake(incoming, self.info_hash)
+            if remote_peer_id == self.peer_id:
+                raise ValueError("Connected to self (peer_id matches our own)")
+            self.remote_peer_id = remote_peer_id
+            logger.debug("Handshake succeeded with %s", self.address)
+            return True
+        except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
+            logger.debug("Handshake failed with %s: %s", self.address, exc)
+            return False
 
-    def handle_message(self, msg_id, payload):
-        """Process a received message. Returns ('piece', index, begin, data) for piece messages."""
-        if msg_id is None:
+    async def _send_bytes(self, data: bytes) -> None:
+        """Write raw bytes to the peer socket and flush."""
+        if self._writer is None or self._writer.is_closing():
+            self.connected = False
+            raise ConnectionError("Not connected to peer")
+        self._writer.write(data)
+        await self._writer.drain()
+
+    async def send_interested(self) -> None:
+        """Tell the peer we are interested in downloading pieces from it."""
+        if not self.am_interested:
+            await self._send_bytes(encode_message(MessageId.INTERESTED))
+            self.am_interested = True
+
+    async def send_request(self, piece_index: int, begin: int, length: int) -> None:
+        """Request one block of a piece from the peer."""
+        await self._send_bytes(encode_request(piece_index, begin, length))
+
+    async def receive_message(self, timeout: float | None = None) -> PeerMessage | None:
+        """Read and decode the next peer message, or return None on timeout/EOF."""
+        if self._reader is None:
             return None
 
-        if msg_id == MSG_CHOKE:
+        read_timeout = self.timeout if timeout is None else timeout
+        try:
+            length_prefix = await asyncio.wait_for(
+                self._reader.readexactly(4),
+                timeout=read_timeout,
+            )
+            length = int.from_bytes(length_prefix, "big")
+
+            if length == 0:
+                return PeerMessage(message_id=None)
+            if length > MAX_MESSAGE_LENGTH:
+                raise ValueError(f"Message length {length} exceeds limit")
+
+            body = await asyncio.wait_for(
+                self._reader.readexactly(length),
+                timeout=read_timeout,
+            )
+        except TimeoutError:
+            return None
+        except (asyncio.IncompleteReadError, OSError, ValueError):
+            self.connected = False
+            return None
+
+        raw_id = body[0]
+        payload = body[1:]
+        try:
+            message_id = MessageId(raw_id)
+        except ValueError:
+            # Ignore extension messages we do not implement (e.g., LTEP/fast ext).
+            logger.debug("Ignoring unknown message ID %d from %s", raw_id, self.address)
+            return PeerMessage(message_id=None)
+
+        return PeerMessage(message_id=message_id, payload=payload)
+
+    def apply_state_message(self, message: PeerMessage) -> None:
+        """Update choking state or piece availability from a received message."""
+        if message.message_id == MessageId.CHOKE:
             self.peer_choking = True
-            print(f"Peer {self.addr} choked us")
-        elif msg_id == MSG_UNCHOKE:
+        elif message.message_id == MessageId.UNCHOKE:
             self.peer_choking = False
-            print(f"Peer {self.addr} unchoked us")
-        elif msg_id == MSG_HAVE:
-            print(f"Peer has piece {struct.unpack('>I', payload)[0]}")
-        elif msg_id == MSG_BITFIELD:
-            self.bitfield = payload
-            print(f"Received bitfield from {self.addr} ({len(payload)} bytes)")
-        elif msg_id == MSG_PIECE:
-            index, begin = struct.unpack(">II", payload[:8])
-            return ('piece', index, begin, payload[8:])
+        elif message.message_id == MessageId.BITFIELD:
+            self.bitfield.replace_from_bytes(message.payload)
+        elif message.message_id == MessageId.HAVE:
+            try:
+                piece_index = parse_have_payload(message.payload)
+                self.bitfield.set_piece(piece_index)
+            except ValueError as exc:
+                logger.debug("Malformed HAVE from %s: %s", self.address, exc)
 
-        return None
+    async def read_initial_messages(self, duration: float = 1.0) -> None:
+        """Briefly read post-handshake messages such as BITFIELD or initial UNCHOKE."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration
 
-    def has_piece(self, piece_index):
-        """Check if peer has a specific piece based on its bitfield."""
-        if self.bitfield is None:
-            return False
-        byte_index = piece_index // 8
-        if byte_index >= len(self.bitfield):
-            return False
-        bit_index = 7 - (piece_index % 8)
-        return bool((self.bitfield[byte_index] >> bit_index) & 1)
+        while loop.time() < deadline:
+            remaining = max(0.05, deadline - loop.time())
+            message = await self.receive_message(timeout=min(remaining, 0.3))
+            if message is None:
+                break
+            self.apply_state_message(message)
+            if self.bitfield.count_available() > 0 and not self.peer_choking:
+                break
 
-    def close(self):
-        if self.socket:
-            self.socket.close()
+    async def wait_until_unchoked(self, max_wait: float = 5.0) -> bool:
+        """Send INTERESTED and wait up to ``max_wait`` seconds for UNCHOKE."""
+        await self.send_interested()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
 
-
-def download_piece(peer, piece_index, piece_length, piece_hash, block_size=BLOCK_SIZE):
-    """Download and verify a complete piece from a connected peer. Returns bytes or None."""
-    # Drain initial messages (bitfield, etc.)
-    for _ in range(50):
-        msg_id, payload = peer.receive_message()
-        if msg_id is not None:
-            peer.handle_message(msg_id, payload)
-
-    if not peer.has_piece(piece_index):
-        print(f"Peer doesn't have piece {piece_index}")
-        return None
-
-    if not peer.interested:
-        peer.send_interested()
-
-    # Wait for unchoke
-    while peer.peer_choking:
-        msg_id, payload = peer.receive_message()
-        if msg_id is not None:
-            peer.handle_message(msg_id, payload)
-        time.sleep(0.1)
-
-    print(f"Downloading piece {piece_index} ({piece_length} bytes)")
-
-    # Request all blocks
-    for begin in range(0, piece_length, block_size):
-        peer.send_request(piece_index, begin, min(block_size, piece_length - begin))
-
-    # Collect response blocks
-    blocks = {}
-    timeout_counter = 0
-    while len(blocks) * block_size < piece_length and timeout_counter < 100:
-        msg_id, payload = peer.receive_message()
-        if msg_id is None:
-            timeout_counter += 1
-            time.sleep(0.1)
-            continue
-
-        result = peer.handle_message(msg_id, payload)
-        if result and result[0] == 'piece' and result[1] == piece_index:
-            blocks[result[2]] = result[3]
-            timeout_counter = 0
-
-    # Assemble and verify
-    if sum(len(b) for b in blocks.values()) < piece_length:
-        print(f"Failed to download complete piece {piece_index}")
-        return None
-
-    complete = b''.join(blocks[offset] for offset in sorted(blocks))
-    if hashlib.sha1(complete).digest() != piece_hash:
-        print(f"Piece {piece_index} hash verification failed!")
-        return None
-
-    print(f"Piece {piece_index} verified ✓")
-    return complete
-
-
-def _get_total_length(info):
-    """Calculate total file size from torrent info dict."""
-    if b'length' in info:
-        return info[b'length']
-    return sum(f[b'length'] for f in info[b'files'])
-
-
-def download_from_peers(torrent_file_path, peers, output_file):
-    """Download a complete torrent file by trying each peer sequentially."""
-    with open(torrent_file_path, 'rb') as f:
-        torrent_data = bdecode(f.read())
-
-    info = torrent_data[b'info']
-    info_hash = hashlib.sha1(bencode(info)).digest()
-    piece_length = info[b'piece length']
-    pieces_hash = info[b'pieces']
-    num_pieces = len(pieces_hash) // 20
-    total_length = _get_total_length(info)
-    peer_id = b'-PY0001-' + b'0' * 12
-
-    print(f"Torrent: {num_pieces} pieces, {total_length} bytes")
-
-    downloaded = [None] * num_pieces
-
-    for ip, port in peers:
-        print(f"\nTrying peer {ip}:{port}")
-        peer = BitTorrentPeer(ip, port, info_hash, peer_id)
-
-        if not peer.connect() or not peer.handshake():
-            peer.close()
-            continue
-
-        for idx in range(num_pieces):
-            if downloaded[idx] is not None:
+        while self.peer_choking and loop.time() < deadline:
+            remaining = max(0.05, deadline - loop.time())
+            message = await self.receive_message(timeout=remaining)
+            if message is None:
                 continue
+            self.apply_state_message(message)
 
-            # Last piece may be smaller
-            pl = total_length - (idx * piece_length) if idx == num_pieces - 1 else piece_length
-            ph = pieces_hash[idx * 20:(idx + 1) * 20]
-            piece_data = download_piece(peer, idx, pl, ph)
+        return not self.peer_choking
 
-            if piece_data:
-                downloaded[idx] = piece_data
-                done = sum(1 for p in downloaded if p is not None)
-                print(f"Progress: {done}/{num_pieces} pieces")
+    async def download_piece(
+        self,
+        piece_index: int,
+        piece_size: int,
+        block_size: int = BLOCK_SIZE,
+    ) -> bytes | None:
+        """Download all blocks of ``piece_index`` and assemble them in order."""
+        if not self.bitfield.has_piece(piece_index):
+            return None
 
-        peer.close()
+        if not await self.wait_until_unchoked():
+            return None
 
-        if all(p is not None for p in downloaded):
-            print("\nDownload complete!")
-            break
+        pending_blocks: deque[tuple[int, int]] = deque(
+            (begin, min(block_size, piece_size - begin))
+            for begin in range(0, piece_size, block_size)
+        )
+        total_blocks = len(pending_blocks)
+        received_blocks: dict[int, bytes] = {}
+        in_flight = 0
 
-    if all(p is not None for p in downloaded):
-        with open(output_file, 'wb') as f:
-            for piece in downloaded:
-                f.write(piece)
-        print(f"File saved to {output_file}")
-    else:
-        done = sum(1 for p in downloaded if p is not None)
-        print(f"Download incomplete: {done}/{num_pieces} pieces")
+        while len(received_blocks) < total_blocks:
+            # Keep up to MAX_PIPELINED_REQUESTS requests active at once.
+            while pending_blocks and in_flight < MAX_PIPELINED_REQUESTS:
+                begin, length = pending_blocks.popleft()
+                await self.send_request(piece_index, begin, length)
+                in_flight += 1
+
+            message = await self.receive_message(timeout=self.timeout)
+            if message is None:
+                return None
+
+            if message.message_id == MessageId.PIECE:
+                try:
+                    msg_index, begin, block_data = parse_piece_payload(message.payload)
+                except ValueError:
+                    return None
+                if msg_index == piece_index and begin not in received_blocks:
+                    received_blocks[begin] = block_data
+                    in_flight = max(0, in_flight - 1)
+            else:
+                self.apply_state_message(message)
+                if message.message_id == MessageId.CHOKE:
+                    return None
+
+        return b"".join(received_blocks[offset] for offset in sorted(received_blocks))
+
+    async def close(self) -> None:
+        """Close the TCP connection cleanly."""
+        if self._writer is not None:
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except OSError:
+                pass
+        self.connected = False
