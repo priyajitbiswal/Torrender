@@ -8,6 +8,7 @@ pipelined blocks.
 
 import asyncio
 from collections import deque
+from collections.abc import Awaitable, Callable
 import logging
 
 from .protocol import (
@@ -18,11 +19,14 @@ from .protocol import (
     PeerMessage,
     RateLimiter,
     build_handshake,
+    encode_have,
     encode_message,
+    encode_piece,
     encode_request,
     parse_handshake,
     parse_have_payload,
     parse_piece_payload,
+    parse_request_payload,
 )
 from .tracker import PeerAddress
 
@@ -54,11 +58,43 @@ class PeerConnection:
         self.bitfield = Bitfield(num_pieces)
         self.peer_choking = True
         self.am_interested = False
+        self.am_choking = True
+        self.peer_interested = False
+        self.bytes_downloaded_from_peer = 0
+        self.bytes_uploaded_to_peer = 0
         self.connected = False
         self.remote_peer_id: bytes | None = None
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+
+    async def accept_incoming(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> bool:
+        """Accept an inbound TCP peer connection and validate its handshake."""
+        self._reader = reader
+        self._writer = writer
+        self.connected = True
+
+        try:
+            incoming = await asyncio.wait_for(
+                reader.readexactly(HANDSHAKE_LENGTH),
+                timeout=self.timeout,
+            )
+            remote_peer_id = parse_handshake(incoming, self.info_hash)
+            if remote_peer_id == self.peer_id:
+                raise ValueError("Connected to self (peer_id matches our own)")
+            self.remote_peer_id = remote_peer_id
+
+            writer.write(build_handshake(self.info_hash, self.peer_id))
+            await writer.drain()
+            return True
+        except (OSError, TimeoutError, asyncio.IncompleteReadError, ValueError) as exc:
+            logger.debug("Inbound handshake failed from %s: %s", self.address, exc)
+            self.connected = False
+            return False
 
     async def connect(self) -> bool:
         """Open a TCP connection to the peer. Returns True on success."""
@@ -111,6 +147,32 @@ class PeerConnection:
             await self._send_bytes(encode_message(MessageId.INTERESTED))
             self.am_interested = True
 
+    async def send_choke(self) -> None:
+        """Tell the peer we will not fulfill its block requests."""
+        if not self.am_choking:
+            await self._send_bytes(encode_message(MessageId.CHOKE))
+            self.am_choking = True
+
+    async def send_unchoke(self) -> None:
+        """Tell the peer it may request blocks from us."""
+        if self.am_choking:
+            await self._send_bytes(encode_message(MessageId.UNCHOKE))
+            self.am_choking = False
+
+    async def send_bitfield(self, raw_bitfield: bytes) -> None:
+        """Send our piece availability bitfield to the peer."""
+        if raw_bitfield:
+            await self._send_bytes(encode_message(MessageId.BITFIELD, raw_bitfield))
+
+    async def send_have(self, piece_index: int) -> None:
+        """Notify the peer that we now have ``piece_index``."""
+        await self._send_bytes(encode_have(piece_index))
+
+    async def send_piece(self, piece_index: int, begin: int, block_data: bytes) -> None:
+        """Send one requested block of data to the peer."""
+        await self._send_bytes(encode_piece(piece_index, begin, block_data))
+        self.bytes_uploaded_to_peer += len(block_data)
+
     async def send_request(self, piece_index: int, begin: int, length: int) -> None:
         """Request one block of a piece from the peer."""
         await self._send_bytes(encode_request(piece_index, begin, length))
@@ -160,6 +222,10 @@ class PeerConnection:
             self.peer_choking = True
         elif message.message_id == MessageId.UNCHOKE:
             self.peer_choking = False
+        elif message.message_id == MessageId.INTERESTED:
+            self.peer_interested = True
+        elif message.message_id == MessageId.NOT_INTERESTED:
+            self.peer_interested = False
         elif message.message_id == MessageId.BITFIELD:
             self.bitfield.replace_from_bytes(message.payload)
         elif message.message_id == MessageId.HAVE:
@@ -204,6 +270,7 @@ class PeerConnection:
         piece_size: int,
         block_size: int = BLOCK_SIZE,
         rate_limiter: RateLimiter | None = None,
+        on_request: Callable[[int, int, int], Awaitable[None]] | None = None,
     ) -> bytes | None:
         """Download all blocks of ``piece_index`` and assemble them in order."""
         if not self.bitfield.has_piece(piece_index):
@@ -239,8 +306,15 @@ class PeerConnection:
                 if msg_index == piece_index and begin not in received_blocks:
                     if rate_limiter is not None:
                         await rate_limiter.acquire(len(block_data))
+                    self.bytes_downloaded_from_peer += len(block_data)
                     received_blocks[begin] = block_data
                     in_flight = max(0, in_flight - 1)
+            elif message.message_id == MessageId.REQUEST and on_request is not None:
+                try:
+                    req_idx, req_begin, req_len = parse_request_payload(message.payload)
+                    await on_request(req_idx, req_begin, req_len)
+                except ValueError:
+                    pass
             else:
                 self.apply_state_message(message)
                 if message.message_id == MessageId.CHOKE:

@@ -105,6 +105,20 @@ class PieceStorage:
         size = self.metadata.piece_size(piece_index)
         return self._read_range(offset, size)
 
+    def read_block(self, piece_index: int, begin: int, length: int) -> bytes:
+        """Read a slice of a piece from disk for serving a peer's REQUEST."""
+        piece_size = self.metadata.piece_size(piece_index)
+        if begin < 0 or length <= 0 or begin + length > piece_size:
+            raise ValueError(
+                f"Invalid block range for piece {piece_index}: begin={begin}, length={length}"
+            )
+        offset = (piece_index * self.metadata.piece_length) + begin
+        return self._read_range(offset, length)
+
+    async def read_block_async(self, piece_index: int, begin: int, length: int) -> bytes:
+        """Read a block off the event loop thread for uploading to peers."""
+        return await asyncio.to_thread(self.read_block, piece_index, begin, length)
+
     def write_piece(self, piece_index: int, data: bytes) -> None:
         """Write a verified piece to its exact byte offset on disk."""
         expected_size = self.metadata.piece_size(piece_index)

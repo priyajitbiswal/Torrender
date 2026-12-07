@@ -89,6 +89,10 @@ class Bitfield:
         """Return how many pieces are currently marked as available."""
         return sum(1 for idx in range(self.num_pieces) if self.has_piece(idx))
 
+    def to_bytes(self) -> bytes:
+        """Return the raw bitfield bytes suitable for a BITFIELD wire message."""
+        return bytes(self._data)
+
 
 def generate_peer_id(prefix: bytes = PEER_ID_PREFIX) -> bytes:
     """Create a 20-byte peer ID starting with ``prefix`` plus random bytes."""
@@ -143,6 +147,25 @@ def encode_request(piece_index: int, begin: int, length: int) -> bytes:
     """Encode a REQUEST message asking for a specific block within a piece."""
     payload = struct.pack(">III", piece_index, begin, length)
     return encode_message(MessageId.REQUEST, payload)
+
+
+def encode_have(piece_index: int) -> bytes:
+    """Encode a HAVE message announcing completion of ``piece_index``."""
+    return encode_message(MessageId.HAVE, struct.pack(">I", piece_index))
+
+
+def encode_piece(piece_index: int, begin: int, block_data: bytes) -> bytes:
+    """Encode a PIECE message carrying one block of data for a remote peer."""
+    header = struct.pack(">II", piece_index, begin)
+    return encode_message(MessageId.PIECE, header + block_data)
+
+
+def parse_request_payload(payload: bytes) -> tuple[int, int, int]:
+    """Extract ``(piece_index, begin, length)`` from a REQUEST message payload."""
+    if len(payload) != 12:
+        raise ValueError(f"REQUEST payload must be 12 bytes, got {len(payload)}")
+    piece_index, begin, length = struct.unpack(">III", payload)
+    return piece_index, begin, length
 
 
 def parse_have_payload(payload: bytes) -> int:

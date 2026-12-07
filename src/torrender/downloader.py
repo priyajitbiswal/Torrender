@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from .peer import PeerConnection
-from .protocol import RateLimiter, generate_peer_id
+from .protocol import Bitfield, MessageId, RateLimiter, generate_peer_id, parse_request_payload
 from .storage import PieceStorage
 from .torrent import TorrentMetadata, load_torrent
 from .tracker import PeerAddress, TrackerError, discover_peers
@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 MAX_RECONNECT_ATTEMPTS = 2
 MAX_REANNOUNCE_ATTEMPTS = 2
+MAX_UPLOAD_SLOTS = 4
+MAX_REQUEST_BLOCK_SIZE = 32 * 1024
 
 
 def format_speed(bytes_per_second: float) -> str:
@@ -81,6 +83,10 @@ class TorrentDownloader:
         peer_refresher: Callable[[], list[PeerAddress]] | None = None,
         sequential: bool = False,
         max_download_rate: int | None = None,
+        max_upload_rate: int | None = None,
+        listen_port: int | None = None,
+        seed: bool = False,
+        seed_duration: float | None = None,
     ) -> None:
         self.metadata = metadata
         self.peers = _normalize_peers(peers)
@@ -91,7 +97,12 @@ class TorrentDownloader:
         self._peer_refresher = peer_refresher
         self.sequential = sequential
         self.max_download_rate = max_download_rate
+        self.max_upload_rate = max_upload_rate
         self.rate_limiter = RateLimiter(max_download_rate) if max_download_rate else None
+        self.upload_rate_limiter = RateLimiter(max_upload_rate) if max_upload_rate else None
+        self.listen_port = listen_port
+        self.seed = seed
+        self.seed_duration = seed_duration
         self.storage = PieceStorage(metadata, destination)
 
         # Shared coordinator state protected by a single lock.
@@ -101,7 +112,10 @@ class TorrentDownloader:
             self.metadata.piece_size(idx) for idx in self.completed_pieces
         )
         self.session_downloaded_bytes = 0
+        self.session_uploaded_bytes = 0
         self._start_time: float | None = None
+        self._optimistic_cursor = 0
+        self._peer_server: asyncio.Server | None = None
 
         self._in_progress_counts: dict[int, int] = {}
         self._persisting_pieces: set[int] = set()
@@ -256,6 +270,144 @@ class TorrentDownloader:
             if not self.is_complete:
                 self._peer_queue.append(address)
 
+    def build_local_bitfield(self) -> bytes:
+        """Build a raw BITFIELD payload reflecting pieces verified on disk."""
+        bitfield = Bitfield(self.metadata.num_pieces)
+        for idx in self.completed_pieces:
+            bitfield.set_piece(idx)
+        return bitfield.to_bytes()
+
+    async def _handle_peer_request(
+        self,
+        peer: PeerConnection,
+        piece_index: int,
+        begin: int,
+        length: int,
+    ) -> None:
+        """Serve a requested block to an unchoked peer if we have the piece."""
+        if peer.am_choking or length <= 0 or length > MAX_REQUEST_BLOCK_SIZE:
+            return
+        if piece_index not in self.completed_pieces:
+            return
+
+        try:
+            block_data = await self.storage.read_block_async(piece_index, begin, length)
+        except ValueError:
+            return
+
+        if self.upload_rate_limiter is not None:
+            await self.upload_rate_limiter.acquire(len(block_data))
+
+        try:
+            await peer.send_piece(piece_index, begin, block_data)
+            self.session_uploaded_bytes += len(block_data)
+        except OSError:
+            peer.connected = False
+
+    async def _rebalance_chokes(self) -> None:
+        """Apply tit-for-tat unchoking: top contributors + 1 optimistic peer."""
+        interested_peers = [
+            peer for peer in list(self.active_peers)
+            if peer.connected and peer.peer_interested
+        ]
+        # Rank interested peers by bytes they sent us (falling back to uploaded bytes).
+        ranked = sorted(
+            interested_peers,
+            key=lambda p: (p.bytes_downloaded_from_peer, -p.bytes_uploaded_to_peer),
+            reverse=True,
+        )
+
+        unchoke_targets: set[PeerConnection] = set(ranked[:MAX_UPLOAD_SLOTS])
+        remaining = ranked[MAX_UPLOAD_SLOTS:]
+        if remaining:
+            optimistic_peer = remaining[self._optimistic_cursor % len(remaining)]
+            unchoke_targets.add(optimistic_peer)
+            self._optimistic_cursor += 1
+
+        for peer in list(self.active_peers):
+            if not peer.connected:
+                continue
+            try:
+                if peer in unchoke_targets:
+                    await peer.send_unchoke()
+                else:
+                    await peer.send_choke()
+            except OSError:
+                peer.connected = False
+
+    async def _broadcast_have(self, piece_index: int) -> None:
+        """Best-effort HAVE notification to active peers when a piece finishes."""
+        for peer in list(self.active_peers):
+            if peer.connected:
+                try:
+                    await peer.send_have(piece_index)
+                except OSError:
+                    pass
+
+    async def _handle_inbound_peer(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Accept an incoming peer connection and serve pieces to it."""
+        sock_peer = writer.get_extra_info("peername") or ("0.0.0.0", 0)
+        address = PeerAddress(ip=str(sock_peer[0]), port=int(sock_peer[1]))
+        peer = PeerConnection(
+            address=address,
+            info_hash=self.metadata.info_hash,
+            peer_id=self.peer_id,
+            num_pieces=self.metadata.num_pieces,
+        )
+
+        if not await peer.accept_incoming(reader, writer):
+            await peer.close()
+            return
+
+        try:
+            if self.completed_pieces:
+                await peer.send_bitfield(self.build_local_bitfield())
+            self.active_peers.append(peer)
+
+            while peer.connected:
+                message = await peer.receive_message(timeout=1.0)
+                if message is None:
+                    if not peer.connected:
+                        break
+                    continue
+
+                if message.message_id == MessageId.REQUEST:
+                    try:
+                        idx, begin, req_len = parse_request_payload(message.payload)
+                        await self._handle_peer_request(peer, idx, begin, req_len)
+                    except ValueError:
+                        break
+                else:
+                    peer.apply_state_message(message)
+                    if message.message_id == MessageId.INTERESTED:
+                        await self._rebalance_chokes()
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            if peer in self.active_peers:
+                self.active_peers.remove(peer)
+            await peer.close()
+
+    async def _start_peer_server(self) -> asyncio.Server | None:
+        """Start listening for inbound peer connections if ``listen_port`` is set."""
+        if self.listen_port is None:
+            return None
+        try:
+            server = await asyncio.start_server(
+                self._handle_inbound_peer, "0.0.0.0", self.listen_port
+            )
+            bound_port = server.sockets[0].getsockname()[1]
+            logger.info("Listening for incoming peers on port %d", bound_port)
+            self._peer_server = server
+            return server
+        except OSError as exc:
+            logger.warning("Could not bind peer listener on port %d: %s", self.listen_port, exc)
+            return None
+
     async def _run_peer_session(self, address: PeerAddress) -> bool:
         """Connect to ``address`` and download pieces.
 
@@ -296,7 +448,10 @@ class TorrentDownloader:
 
                 piece_size = self.metadata.piece_size(piece_index)
                 piece_data = await peer.download_piece(
-                    piece_index, piece_size, rate_limiter=self.rate_limiter
+                    piece_index,
+                    piece_size,
+                    rate_limiter=self.rate_limiter,
+                    on_request=lambda idx, b, l, p=peer: self._handle_peer_request(p, idx, b, l),
                 )
 
                 if piece_data is None:
@@ -318,6 +473,7 @@ class TorrentDownloader:
                 saved_new = await self._save_verified_piece(piece_index, piece_data)
                 if saved_new:
                     attempted_endgame.discard(piece_index)
+                    await self._broadcast_have(piece_index)
                     logger.debug(
                         "Saved piece %d from %s (%d/%d)",
                         piece_index,
@@ -388,6 +544,9 @@ class TorrentDownloader:
             else 0.1
         )
         speed = self.session_downloaded_bytes / elapsed if self._start_time is not None else 0.0
+        upload_speed = (
+            self.session_uploaded_bytes / elapsed if self._start_time is not None else 0.0
+        )
         remaining_bytes = max(0, self.metadata.total_length - self.completed_bytes)
         eta_seconds = (remaining_bytes / speed) if speed > 0 else None
 
@@ -420,6 +579,9 @@ class TorrentDownloader:
             "percent": round(percent, 2),
             "speed_bps": speed,
             "speed_text": format_speed(speed),
+            "uploaded_bytes": self.session_uploaded_bytes,
+            "upload_speed_bps": upload_speed,
+            "upload_speed_text": format_speed(upload_speed),
             "eta_text": format_eta(eta_seconds),
             "active_peers": peers_snapshot,
             "piece_states": piece_states,
@@ -429,17 +591,31 @@ class TorrentDownloader:
         """Log piece progress, percentage, transfer speed, ETA, and active peers."""
         snap = self.get_progress_snapshot()
         logger.info(
-            "Progress: %d/%d pieces (%.1f%%) | %s | ETA %s | %d active peers",
+            "Progress: %d/%d pieces (%.1f%%) | Down %s | Up %s | ETA %s | %d active peers",
             snap["completed_count"],
             snap["num_pieces"],
             snap["percent"],
             snap["speed_text"],
+            snap["upload_speed_text"],
             snap["eta_text"],
             len(snap["active_peers"]),
         )
 
+    async def _seed_loop(self) -> None:
+        """Continue serving verified pieces to peers until stopped or ``seed_duration`` elapses."""
+        logger.info("Seeding '%s' to swarm...", self.metadata.name)
+        started = time.monotonic()
+        try:
+            while True:
+                if self.seed_duration is not None and (time.monotonic() - started) >= self.seed_duration:
+                    break
+                await self._rebalance_chokes()
+                await asyncio.sleep(0.5 if self.seed_duration is not None else 5.0)
+        except asyncio.CancelledError:
+            pass
+
     async def download(self) -> bool:
-        """Download all missing pieces concurrently and return True if complete."""
+        """Download missing pieces concurrently (and seed if ``self.seed`` is True)."""
         total_mb = self.metadata.total_length / (1024 * 1024)
         logger.info(
             "Starting '%s' (%d pieces, %.2f MiB)",
@@ -448,55 +624,71 @@ class TorrentDownloader:
             total_mb,
         )
 
-        if self.is_complete:
-            logger.info("All %d pieces are already verified on disk", self.metadata.num_pieces)
-            return True
+        server = await self._start_peer_server()
+        try:
+            if self.is_complete:
+                logger.info("All %d pieces are already verified on disk", self.metadata.num_pieces)
+                if self.seed:
+                    self._start_time = time.monotonic()
+                    await self._seed_loop()
+                return True
 
-        if not self._peer_queue:
-            logger.error("No peers available to download from")
+            if not self._peer_queue and server is None:
+                logger.error("No peers available to download from")
+                return False
+
+            self._start_time = time.monotonic()
+            reannounce_count = 0
+
+            while not self.is_complete:
+                async with self._state_lock:
+                    queue_size = len(self._peer_queue)
+                if queue_size == 0:
+                    if reannounce_count >= MAX_REANNOUNCE_ATTEMPTS:
+                        break
+                    reannounce_count += 1
+                    added = await self._try_reannounce()
+                    if added == 0:
+                        break
+                    queue_size = added
+
+                worker_count = min(self.max_peers, queue_size)
+                tasks = [
+                    asyncio.create_task(self._worker_loop())
+                    for _ in range(worker_count)
+                ]
+
+                try:
+                    tick = 0
+                    while not self.is_complete and any(not task.done() for task in tasks):
+                        await asyncio.sleep(1.0)
+                        tick += 1
+                        if tick % 10 == 0:
+                            await self._rebalance_chokes()
+                        self._log_progress()
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            if self.is_complete:
+                logger.info("Download complete! Saved to '%s'", self.storage.destination)
+                if self.seed:
+                    await self._seed_loop()
+                return True
+
+            logger.warning(
+                "Download incomplete: %d/%d pieces",
+                len(self.completed_pieces),
+                self.metadata.num_pieces,
+            )
             return False
-
-        self._start_time = time.monotonic()
-        reannounce_count = 0
-
-        while not self.is_complete:
-            async with self._state_lock:
-                queue_size = len(self._peer_queue)
-            if queue_size == 0:
-                if reannounce_count >= MAX_REANNOUNCE_ATTEMPTS:
-                    break
-                reannounce_count += 1
-                added = await self._try_reannounce()
-                if added == 0:
-                    break
-                queue_size = added
-
-            worker_count = min(self.max_peers, queue_size)
-            tasks = [
-                asyncio.create_task(self._worker_loop())
-                for _ in range(worker_count)
-            ]
-
-            try:
-                while not self.is_complete and any(not task.done() for task in tasks):
-                    await asyncio.sleep(1.0)
-                    self._log_progress()
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        if self.is_complete:
-            logger.info("Download complete! Saved to '%s'", self.storage.destination)
-            return True
-
-        logger.warning(
-            "Download incomplete: %d/%d pieces",
-            len(self.completed_pieces),
-            self.metadata.num_pieces,
-        )
-        return False
+        finally:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+                self._peer_server = None
 
 
 async def download_torrent(
@@ -507,6 +699,9 @@ async def download_torrent(
     peer_id: bytes | None = None,
     sequential: bool = False,
     max_download_rate: int | None = None,
+    max_upload_rate: int | None = None,
+    listen_port: int | None = None,
+    seed: bool = False,
 ) -> bool:
     """Download a parsed ``TorrentMetadata`` into ``destination``."""
     downloader = TorrentDownloader(
@@ -517,6 +712,9 @@ async def download_torrent(
         peer_id=peer_id,
         sequential=sequential,
         max_download_rate=max_download_rate,
+        max_upload_rate=max_upload_rate,
+        listen_port=listen_port,
+        seed=seed,
     )
     return await downloader.download()
 
